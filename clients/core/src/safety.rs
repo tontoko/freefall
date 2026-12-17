@@ -132,6 +132,8 @@ pub enum ConfirmPolicy {
     #[default]
     Deny,
     Approve,
+    /// Defer `confirm.request` to an interactive UI (`Client::pending_confirms` + `reply_confirm`).
+    Interactive,
 }
 
 /// May a command with `cmd_mode` run in a session in `session_mode`?

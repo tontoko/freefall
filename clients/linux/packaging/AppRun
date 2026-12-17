@@ -1,18 +1,19 @@
 #!/bin/sh
 # Freefall AppImage entry point.
 #
-#   Freefall.AppImage [client flags]   start the brain on 127.0.0.1:8765 if
-#                                      none is running, then the client
+#   Freefall.AppImage                  launch the GTK4 desktop app (auto-starts bundled brain)
+#   Freefall.AppImage gui [flags]      launch the GTK4 desktop app explicitly
 #   Freefall.AppImage brain [flags]    run only the brain (loopback)
-#   Freefall.AppImage client [flags]   run only the client
-#
-# Client flags: freefall-linux --help. Dry-run is the default mode; full
-# screen is the default capture, --private NAME binds one app instead.
+#   Freefall.AppImage client [flags]   run only the headless CLI client
+#   Freefall.AppImage [client flags]   start the brain on 127.0.0.1:8765 if
+#                                      none is running, then run the CLI client
 set -eu
 HERE="$(dirname "$(readlink -f "$0")")"
 PY="$HERE/python/bin/python3"
+APP="$HERE/usr/bin/freefall-linux-app"
 CLIENT="$HERE/usr/bin/freefall-linux"
 export PYTHONNOUSERSITE=1
+export FREEFALL_PYTHON="$PY"
 
 brain() {
   exec "$PY" -I -c 'import sys; from freefall.cli import main; sys.argv[0] = "freefall-brain"; sys.exit(main())' serve --host 127.0.0.1 "$@"
@@ -22,7 +23,12 @@ listening() {
   "$PY" -I -c 'import socket, sys; s = socket.socket(); s.settimeout(0.3); sys.exit(s.connect_ex(("127.0.0.1", 8765)))'
 }
 
+if [ "$#" -eq 0 ] && [ -x "$APP" ]; then
+  exec "$APP"
+fi
+
 case "${1:-}" in
+  gui) shift; exec "$APP" "$@" ;;
   brain) shift; brain "$@" ;;
   client) shift; exec "$CLIENT" "$@" ;;
 esac
@@ -32,14 +38,9 @@ if listening; then
 fi
 BRAIN=
 CLIENT_PID=
-# True when $1 is a process this shell started and has not reaped: its parent
-# is this shell. A saved process ID that has been reaped and reused by another
-# program fails this, so nothing found by name, by port or by chance is stopped.
 owned() {
   [ -n "$1" ] && [ "$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$1/status" 2>/dev/null)" = "$$" ]
 }
-# Stop and reap the brain and client this script started. $! covers a child
-# started just before a signal arrived, when its ID is not saved yet.
 cleanup() {
   trap '' INT TERM
   for pid in "$CLIENT_PID" "$BRAIN" "${!:-}"; do
@@ -63,8 +64,6 @@ until listening; do
   fi
   sleep 0.1
 done
-# Wait in the shell so it can run a signal trap without waiting for a foreground client.
-# Save stdin before the shell gives the asynchronous command /dev/null.
 {
   "$CLIENT" "$@" <&3 3<&- &
   CLIENT_PID=$!

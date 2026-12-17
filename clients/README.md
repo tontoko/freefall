@@ -84,3 +84,27 @@ Dependencies are pinned exactly in `Cargo.toml` and fixed with checksums in
 `Cargo.lock`; build with `--locked`. Add one only pinned, with a reason.
 Linux: `x11rb` 0.13.2, `zbus` 5.13.2 (pure Rust), `jpeg-encoder` 0.6.1 (pure
 Rust, all OSes), `pipewire` 0.9.2 (optional, needs libpipewire-0.3 and clang).
+
+## Linux Desktop App (`freefall-linux-app`)
+
+The Linux desktop app brings full macOS feature parity to Linux (X11 and Wayland) using native GTK4 + D-Bus (`zbus`):
+
+- **System tray**: Freedesktop `StatusNotifierItem` over D-Bus (KDE Plasma, GNOME AppIndicator, Hyprland/Waybar, Sway, XFCE).
+- **Command Popover**: Ask box, Push-to-Talk microphone streaming (24 kHz mono PCM16 via PipeWire `pw-record` / PulseAudio `parec` / ALSA `arecord`), Live mode toggle, Dry-run / Background / Guide / Drive mode switcher, live streaming steps, answer card, and recent history.
+- **Interactive Confirmation Pill & Companion Overlay**: Animated companion buddy (7 states + mic level rings), Draw-on-Screen ink layer (Esc to clear), and floating confirmation pill with countdown auto-deny (Return = Now, Esc = Cancel).
+- **7-Pane Settings Window**: General, Voice (local Whisper + system/OpenAI TTS), Models (brain auto-start + Freedesktop Secret Service keyring for KDE Wallet / GNOME Keyring), Safety (Drive mode consent + countdown + pointer tolerance), Shortcuts, Privacy (Private mode, `~/.freefall/memory.json`, per-app notes, environment checks), and About.
+- **6-Step Onboarding Wizard & Run History Viewer**.
+
+Build and run on Linux:
+
+```bash
+make linux-app          # GTK4 desktop app + Python brain (.venv)
+make linux-app-wayland  # Same with PipeWire Wayland screen capture (libpipewire >= 1.0)
+./clients/target/release/freefall-linux-app
+```
+
+Arch Linux / CachyOS:
+
+```bash
+cd clients/linux/packaging && makepkg -si
+```

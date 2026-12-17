@@ -39,6 +39,21 @@ pub mod proc;
 pub mod target;
 pub mod windows;
 
+pub mod audio;
+pub mod autostart;
+pub mod brain;
+pub mod doctor;
+pub mod history;
+pub mod keyring;
+pub mod memory;
+pub mod settings;
+pub mod tray;
+pub mod tts;
+pub mod worker;
+
+#[cfg(all(target_os = "linux", feature = "gui"))]
+pub mod gui;
+
 #[cfg(target_os = "linux")]
 pub mod atspi_dbus;
 #[cfg(target_os = "linux")]

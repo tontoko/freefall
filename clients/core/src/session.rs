@@ -31,6 +31,8 @@ pub struct ClientConfig {
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
+    /// Extra capabilities advertised by interactive GUI clients (e.g. "live", "draw", "voice.out").
+    pub extra_capabilities: Vec<String>,
 }
 
 impl ClientConfig {
@@ -42,6 +44,7 @@ impl ClientConfig {
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
+            extra_capabilities: Vec::new(),
         }
     }
 }
@@ -115,6 +118,12 @@ pub struct Client<T: Transport> {
     pub results: Vec<CommandResult>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
+    /// Sequence number for outgoing 24 kHz mono PCM16 audio frames.
+    audio_seq: u32,
+    /// Pending interactive confirmations waiting for UI approval/denial.
+    pub pending_confirms: VecDeque<ConfirmRequest>,
+    /// Incoming agent voice PCM16 chunks (`MediaKind::VoiceOut`) in Live mode.
+    pub voice_out: VecDeque<Vec<u8>>,
 }
 
 impl<T: Transport> Client<T> {
@@ -144,6 +153,9 @@ impl<T: Transport> Client<T> {
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
+            audio_seq: 0,
+            pending_confirms: VecDeque::new(),
+            voice_out: VecDeque::new(),
         }
     }
 
@@ -178,6 +190,11 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        }
+        for cap in &self.cfg.extra_capabilities {
+            if !capabilities.contains(cap) {
+                capabilities.push(cap.clone());
+            }
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -214,6 +231,112 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// Stream one 24 kHz mono PCM16 audio chunk (typically 40 ms = 1920 bytes).
+    pub fn send_audio_pcm16(&mut self, pcm16: &[u8]) -> Result<(), String> {
+        self.audio_seq = self.audio_seq.wrapping_add(1);
+        let frame = media::encode(MediaKind::AudioIn, self.now(), self.audio_seq, pcm16);
+        self.t.send_binary(frame)
+    }
+
+    /// Signal end of push-to-talk audio utterance.
+    pub fn send_audio_end(&mut self) -> Result<(), String> {
+        self.send(ev::INPUT_AUDIO_END, &json!({}))
+    }
+
+    /// Start Live mode (always-on voice + screen).
+    pub fn start_live(&mut self, provider: Option<String>, speak: Option<bool>) -> Result<(), String> {
+        self.send(ev::LIVE_START, &LiveStart { provider, speak })
+    }
+
+    /// Stop Live mode.
+    pub fn stop_live(&mut self) -> Result<(), String> {
+        self.send(ev::LIVE_STOP, &json!({}))
+    }
+
+    /// Sync local memory summary to the brain session (empty clears it).
+    pub fn send_memory(&mut self, text: &str) -> Result<(), String> {
+        let trimmed: String = text.chars().take(2000).collect();
+        self.send(ev::MEMORY_SET, &MemorySet { text: trimmed })
+    }
+
+    /// Notify the brain that the user cleared or dismissed on-screen drawings.
+    pub fn send_draw_event(&mut self, kind: &str, ids: Option<Vec<String>>) -> Result<(), String> {
+        self.send(
+            ev::DRAW_EVENT,
+            &DrawEvent {
+                kind: kind.to_string(),
+                ids,
+            },
+        )
+    }
+
+    /// Answer a pending interactive confirmation request.
+    pub fn reply_confirm(&mut self, confirm_id: &str, approved: bool) -> Result<(), String> {
+        self.pending_confirms.retain(|c| c.confirm_id != confirm_id);
+        let effective = approved && !self.stopped;
+        self.log.push(format!("confirm {:?}: {}", effective, confirm_id));
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: confirm_id.to_string(),
+                approved: effective,
+            },
+        )
+    }
+
+    /// Update mode and drive consent dynamically while connected.
+    pub fn set_mode(&mut self, mode: Mode, drive_consent: bool) -> Result<(), String> {
+        self.cfg.mode = mode;
+        self.cfg.drive_consent = drive_consent;
+        let frontmost_app = match &self.cfg.scope {
+            CaptureScope::Private { name, .. } => Some(name.clone()),
+            CaptureScope::FullScreen { .. } => None,
+        };
+        self.send(
+            ev::CLIENT_STATE,
+            &ClientState {
+                held: Vec::new(),
+                frontmost_app,
+                pointer: Point { x: 0.0, y: 0.0 },
+                drive_consent: Some(drive_consent),
+            },
+        )
+    }
+
+    /// Stop all running actions immediately (e.g. Esc twice or Stop button).
+    pub fn stop_all(&mut self, reason: &str) -> Result<(), String> {
+        self.stopped = true;
+        self.arbiter.kill.trigger(reason);
+        let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
+        self.wake = None;
+        let released = self.release_input();
+        // Deny any pending confirmations on stop.
+        let pending: Vec<ConfirmRequest> = self.pending_confirms.drain(..).collect();
+        for p in pending {
+            let _ = self.send(
+                ev::CONFIRM_REPLY,
+                &ConfirmReply {
+                    confirm_id: p.confirm_id,
+                    approved: false,
+                },
+            );
+        }
+        self.send(
+            ev::INPUT_NACK,
+            &InputNack {
+                scope: NackScope::Escape,
+                cmd_ids,
+                released,
+            },
+        )
+    }
+
+    /// Clear stop flag so the user can start a new task in a long-lived GUI session.
+    pub fn reset_stop(&mut self) {
+        self.stopped = false;
+        self.arbiter.kill.reset();
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -325,7 +448,12 @@ impl<T: Transport> Client<T> {
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(bytes)) => {
+                if let Ok((MediaKind::VoiceOut, _, _, payload)) = media::decode(&bytes) {
+                    self.voice_out.push_back(payload.to_vec());
+                }
+                return Ok(None);
+            }
             Some(Incoming::Closed) => return Err("brain closed the session".into()),
             Some(Incoming::Text(t)) => t,
         };
@@ -354,15 +482,19 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
-                self.log.push(format!("confirm {:?}: {}", approved, r.summary));
-                self.send(
-                    ev::CONFIRM_REPLY,
-                    &ConfirmReply {
-                        confirm_id: r.confirm_id.clone(),
-                        approved,
-                    },
-                )?;
+                if self.cfg.confirm == ConfirmPolicy::Interactive && !self.stopped {
+                    self.pending_confirms.push_back(r.clone());
+                } else {
+                    let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                    self.log.push(format!("confirm {:?}: {}", approved, r.summary));
+                    self.send(
+                        ev::CONFIRM_REPLY,
+                        &ConfirmReply {
+                            confirm_id: r.confirm_id.clone(),
+                            approved,
+                        },
+                    )?;
+                }
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
@@ -387,7 +519,12 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(_)
+            | BrainEvent::InkDraw(_)
+            | BrainEvent::LiveState(_)
+            | BrainEvent::LiveTranscript(_)
+            | BrainEvent::LiveActivity(_)
+            | BrainEvent::Other(_) => {}
         }
         Ok(())
     }

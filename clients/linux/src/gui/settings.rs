@@ -603,6 +603,7 @@ fn build_models_pane(settings: Rc<RefCell<AppSettings>>, cmd_tx: Sender<UiComman
         prov_dd.connect_selected_notify(move |dd| {
             if let Some(spec) = PROVIDERS.get(dd.selected() as usize) {
                 m_e.set_text(spec.default_model);
+                m_e.set_placeholder_text(spec.default_model.is_empty().then_some("Default model"));
             }
         });
     }
@@ -882,7 +883,7 @@ fn build_shortcuts_pane(settings: Rc<RefCell<AppSettings>>, on_shortcuts_changed
 
     b.append(&row_with("Push to talk (hold)", None, &talk_entry));
     b.append(&row_with("Open command box", None, &open_entry));
-    let esc_lbl = Label::new(Some("Esc Esc (Wayland: Super+Esc)"));
+    let esc_lbl = Label::new(Some("Esc Esc (Wayland: Super+Alt+Esc)"));
     esc_lbl.add_css_class("ff-mono");
     b.append(&row_with("Stop everything", Some("Always on, cannot be disabled."), &esc_lbl));
     b.append(&row_with("Also stop with", None, &stop_entry));
@@ -912,7 +913,7 @@ fn build_shortcuts_pane(settings: Rc<RefCell<AppSettings>>, on_shortcuts_changed
                     msgs.push(format!("Talk: {}", c.message));
                 }
             } else if !te.text().trim().is_empty() {
-                msgs.push("Talk: invalid shortcut format (e.g. Ctrl+Space)".into());
+                msgs.push("Talk: invalid shortcut format (e.g. Alt+Super+Space)".into());
             }
             lbl.set_text(&msgs.join(" | "));
         }
@@ -932,10 +933,10 @@ fn build_shortcuts_pane(settings: Rc<RefCell<AppSettings>>, on_shortcuts_changed
     }
     b.append(&conflict_lbl);
 
-    let restore_btn = Button::with_label("Restore Ctrl+Space");
+    let restore_btn = Button::with_label(&format!("Restore {}", shortcuts::DEFAULT_TALK));
     {
         let te = talk_entry.clone();
-        restore_btn.connect_clicked(move |_| te.set_text("Ctrl+Space"));
+        restore_btn.connect_clicked(move |_| te.set_text(shortcuts::DEFAULT_TALK));
     }
     b.append(&restore_btn);
     b

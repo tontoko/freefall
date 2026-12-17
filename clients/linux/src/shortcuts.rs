@@ -8,7 +8,7 @@
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,9 @@ use crate::display::DisplayServer;
 pub const PORTAL_TALK_ID: &str = "freefall-talk";
 pub const PORTAL_OPEN_ID: &str = "freefall-open";
 pub const PORTAL_STOP_ID: &str = "freefall-stop";
+
+/// Default push-to-talk keys, in `ShortcutSpec::format` form.
+pub const DEFAULT_TALK: &str = "Alt+Super+Space";
 
 /// X11 modifier mask bits (from X11/X.h, matching `xproto::ModMask`).
 pub const X11_MOD_SHIFT: u16 = 1 << 0; // ShiftMask (0x0001)
@@ -235,13 +238,13 @@ impl ShortcutSpec {
         format!("{} and {}", parts.join(", "), last)
     }
 
-    /// Push-to-talk default: hold `Ctrl+Space` (mirrors macOS `Shortcut.defaultTalk`).
+    /// Push-to-talk default: hold `Alt+Super+Space`. Not macOS's `Ctrl+Space`,
+    /// which Fcitx and IBus use to switch the input method on Linux.
     pub fn default_talk() -> Self {
-        Self::parse("Ctrl+Space").expect("valid default talk shortcut")
+        Self::parse(DEFAULT_TALK).expect("valid default talk shortcut")
     }
 
-    /// Fallback talk shortcut when `Ctrl+Space` is claimed by an input method
-    /// (mirrors macOS `SystemShortcuts.fallbackTalk`).
+    /// Fallback talk shortcut (mirrors macOS `SystemShortcuts.fallbackTalk`).
     pub fn fallback_talk() -> Self {
         Self::parse("Ctrl+Shift+Space").expect("valid fallback talk shortcut")
     }
@@ -558,6 +561,22 @@ impl RepeatFilter {
     }
 }
 
+/// The requested shortcuts the desktop bound to no keys (missing from its
+/// answer, or with an empty `trigger_description`), by their display name.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unbound_names(requested: &[&str], bound: &[(String, String)]) -> Vec<String> {
+    requested
+        .iter()
+        .filter(|id| !bound.iter().any(|(b, keys)| b == *id && !keys.trim().is_empty()))
+        .map(|id| match *id {
+            PORTAL_TALK_ID => "push to talk".to_string(),
+            PORTAL_OPEN_ID => "open Freefall".to_string(),
+            PORTAL_STOP_ID => "stop".to_string(),
+            other => other.to_string(),
+        })
+        .collect()
+}
+
 /// Map a Freedesktop `GlobalShortcuts` portal signal (`Activated`/`Deactivated`)
 /// and shortcut ID to a `GlobalShortcutEvent`.
 pub fn portal_signal_to_event(member: &str, shortcut_id: &str) -> Option<GlobalShortcutEvent> {
@@ -579,6 +598,25 @@ pub enum ShortcutBackend {
     None,
 }
 
+/// A started Wayland portal session. Dropping it stops the listener and closes
+/// the session, also when nobody picked the result up any more.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct WaylandSession {
+    stop_flag: Arc<AtomicBool>,
+    close: Option<Box<dyn FnOnce() + Send>>,
+    /// Shortcuts the desktop registered without any keys.
+    unbound: Vec<String>,
+}
+
+impl Drop for WaylandSession {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(close) = self.close.take() {
+            close();
+        }
+    }
+}
+
 /// Manages the background global shortcut listener thread.
 ///
 /// Automatically stops the background listener and releases grabs / closes the
@@ -587,9 +625,22 @@ pub struct GlobalShortcutManager {
     backend: ShortcutBackend,
     warning: Option<String>,
     stop_flag: Arc<AtomicBool>,
-    join_on_stop: bool,
-    on_stop: Option<Box<dyn FnOnce() + Send>>,
     thread: Option<JoinHandle<()>>,
+    /// The Wayland portal may show a dialog: its answer arrives here.
+    pending: Option<Receiver<Result<WaylandSession, String>>>,
+    session: Option<WaylandSession>,
+}
+
+const PENDING_NOTICE: &str = "Your desktop is asking to allow Freefall's shortcuts. Look for its dialog.";
+
+/// What to tell the user when the desktop registered shortcuts without keys.
+fn unbound_warning(unbound: &[String]) -> Option<String> {
+    (!unbound.is_empty()).then(|| {
+        format!(
+            "No keys are set for: {}. Choose them in your desktop's shortcut settings, under Freefall.",
+            unbound.join(", ")
+        )
+    })
 }
 
 impl GlobalShortcutManager {
@@ -613,9 +664,58 @@ impl GlobalShortcutManager {
             backend: ShortcutBackend::None,
             warning: Some(warning.into()),
             stop_flag: Arc::new(AtomicBool::new(true)),
-            join_on_stop: false,
-            on_stop: None,
             thread: None,
+            pending: None,
+            session: None,
+        }
+    }
+
+    /// Run a portal bind off the caller's thread: the desktop may wait up to
+    /// 120 s for the user's answer, and the caller is the GTK main loop.
+    fn in_background(bind: impl FnOnce() -> Result<WaylandSession, String> + Send + 'static) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("freefall-shortcut-bind".into())
+            .spawn(move || {
+                let _ = tx.send(bind());
+            });
+        match spawned {
+            Ok(_) => Self {
+                backend: ShortcutBackend::Wayland,
+                warning: None,
+                stop_flag: Arc::new(AtomicBool::new(false)),
+                thread: None,
+                pending: Some(rx),
+                session: None,
+            },
+            Err(err) => Self::inactive(format!("shortcut thread: {err}")),
+        }
+    }
+
+    /// Take the desktop's answer if it has arrived. Never blocks.
+    pub fn poll(&mut self) {
+        let Some(rx) = &self.pending else { return };
+        let answer = match rx.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("the shortcut thread ended".into()),
+            Ok(answer) => answer,
+        };
+        self.pending = None;
+        match answer {
+            Ok(session) => {
+                self.warning = unbound_warning(&session.unbound);
+                self.session = Some(session);
+            }
+            Err(err) => *self = Self::inactive(format!("Global shortcuts are off: {err}")),
+        }
+    }
+
+    /// What the user should know now: a dialog is waiting, or keys are missing.
+    pub fn notice(&self) -> Option<&str> {
+        if self.pending.is_some() {
+            Some(PENDING_NOTICE)
+        } else {
+            self.warning()
         }
     }
 
@@ -633,27 +733,13 @@ impl GlobalShortcutManager {
                     backend: ShortcutBackend::X11,
                     warning: None,
                     stop_flag,
-                    join_on_stop: true,
-                    on_stop: None,
                     thread: Some(thread),
+                    pending: None,
+                    session: None,
                 },
                 Err(err) => Self::inactive(format!("X11 global shortcuts unavailable: {err}")),
             },
-            DisplayServer::Wayland => match wayland_backend::start(talk, open, stop, tx) {
-                Ok((stop_flag, close_fn, thread)) => Self {
-                    backend: ShortcutBackend::Wayland,
-                    warning: None,
-                    stop_flag,
-                    // The Wayland signal iterator blocks on D-Bus; close the
-                    // portal session without blocking the caller on `join()`.
-                    join_on_stop: false,
-                    on_stop: Some(close_fn),
-                    thread: Some(thread),
-                },
-                Err(err) => {
-                    Self::inactive(format!("Wayland GlobalShortcuts portal unavailable: {err}"))
-                }
-            },
+            DisplayServer::Wayland => Self::in_background(move || wayland_backend::start(talk, open, stop, tx)),
             DisplayServer::None => {
                 Self::inactive("no graphical display detected (DISPLAY / WAYLAND_DISPLAY unset)")
             }
@@ -686,11 +772,10 @@ impl GlobalShortcutManager {
     /// Signal the background listener to stop and release resources.
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
-        if let Some(cleanup) = self.on_stop.take() {
-            cleanup();
-        }
+        self.pending = None;
+        self.session = None;
         if let Some(handle) = self.thread.take() {
-            if self.join_on_stop && handle.thread().id() != std::thread::current().id() {
+            if handle.thread().id() != std::thread::current().id() {
                 let _ = handle.join();
             }
         }
@@ -934,7 +1019,7 @@ mod wayland_backend {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::Sender;
-    use std::thread::{self, JoinHandle};
+    use std::thread;
     use std::time::Duration;
 
     use zbus::blocking::Connection;
@@ -946,7 +1031,7 @@ mod wayland_backend {
 
     use super::{
         GlobalShortcutEvent, PORTAL_OPEN_ID, PORTAL_STOP_ID, PORTAL_TALK_ID, ShortcutSpec,
-        portal_signal_to_event,
+        WaylandSession, portal_signal_to_event, unbound_names,
     };
 
     const GS_IFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
@@ -1017,7 +1102,7 @@ mod wayland_backend {
         open: Option<ShortcutSpec>,
         stop: Option<ShortcutSpec>,
         tx: Sender<GlobalShortcutEvent>,
-    ) -> Result<(Arc<AtomicBool>, Box<dyn FnOnce() + Send>, JoinHandle<()>), String> {
+    ) -> Result<WaylandSession, String> {
         let conn = zbus::blocking::connection::Builder::session()
             .map_err(|e| format!("session bus builder: {e}"))?
             .method_timeout(CALL_TIMEOUT)
@@ -1080,13 +1165,19 @@ mod wayland_backend {
         let bind_token = format!("freefall_gs_bind_{pid}");
         let mut bind_opts = Options::new();
         bind_opts.insert("handle_token", Value::from(bind_token.as_str()));
-        portal_request(
+        let requested: Vec<&str> = bindings.iter().map(|(id, _)| *id).collect();
+        let results = portal_request(
             &conn,
             "BindShortcuts",
             &bind_token,
             &(ObjectPath::from(&session), bindings, "", bind_opts),
         )
         .map_err(|err| monitor::bind_error(err, &app_id, &registered))?;
+        let bound = results
+            .get("shortcuts")
+            .map(|v| crate::portal_dbus::parse_shortcuts(v))
+            .unwrap_or_default();
+        let unbound = unbound_names(&requested, &bound);
 
         let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(&conn)
             .destination(DESTINATION)
@@ -1118,7 +1209,7 @@ mod wayland_backend {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop_flag);
 
-        let handle = thread::Builder::new()
+        thread::Builder::new()
             .name("freefall-wayland-shortcuts".into())
             .spawn(move || {
                 let _keep_conn = conn;
@@ -1153,7 +1244,11 @@ mod wayland_backend {
             })
             .map_err(|e| format!("spawn wayland shortcuts thread: {e}"))?;
 
-        Ok((stop_flag, close_fn, handle))
+        Ok(WaylandSession {
+            stop_flag,
+            close: Some(close_fn),
+            unbound,
+        })
     }
 }
 
@@ -1208,8 +1303,75 @@ mod tests {
     }
 
     #[test]
+    fn shortcuts_without_keys_are_reported() {
+        let b = |id: &str, keys: &str| (id.to_string(), keys.to_string());
+        let asked = [PORTAL_TALK_ID, PORTAL_OPEN_ID];
+        // KDE answers with empty triggers when an earlier dialog was missed.
+        let none = unbound_names(&asked, &[b(PORTAL_TALK_ID, ""), b(PORTAL_OPEN_ID, " ")]);
+        assert!(unbound_warning(&none).unwrap().contains("push to talk, open Freefall"));
+        assert_eq!(unbound_names(&asked, &[b(PORTAL_TALK_ID, "Meta+F9")]), ["open Freefall"]);
+        let all = unbound_names(&asked, &[b(PORTAL_TALK_ID, "Meta+F9"), b(PORTAL_OPEN_ID, "F8")]);
+        assert_eq!(unbound_warning(&all), None);
+    }
+
+    #[test]
+    fn a_waiting_dialog_never_blocks_and_a_late_session_is_closed() {
+        let closed = Arc::new(AtomicBool::new(false));
+        let start = |closed: &Arc<AtomicBool>| {
+            let (answer, dialog) = std::sync::mpsc::channel::<Result<(), String>>();
+            let c = Arc::clone(closed);
+            let m = GlobalShortcutManager::in_background(move || {
+                dialog.recv().unwrap()?;
+                Ok(WaylandSession {
+                    stop_flag: Arc::new(AtomicBool::new(false)),
+                    close: Some(Box::new(move || c.store(true, Ordering::SeqCst))),
+                    unbound: Vec::new(),
+                })
+            });
+            (m, answer)
+        };
+        let wait = |done: &mut dyn FnMut() -> bool| {
+            for _ in 0..500 {
+                if done() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("timed out");
+        };
+
+        let (mut m, answer) = start(&closed);
+        m.poll();
+        assert_eq!(m.notice(), Some(PENDING_NOTICE));
+        answer.send(Ok(())).unwrap();
+        wait(&mut || {
+            m.poll();
+            m.notice().is_none()
+        });
+        assert!(m.is_active() && !closed.load(Ordering::SeqCst));
+        drop(m);
+        assert!(closed.swap(false, Ordering::SeqCst));
+
+        // Settings restarted the shortcuts while the dialog was still open.
+        let (m, answer) = start(&closed);
+        drop(m);
+        answer.send(Ok(())).unwrap();
+        wait(&mut || closed.load(Ordering::SeqCst));
+
+        let (mut m, answer) = start(&closed);
+        answer.send(Err("the user cancelled".into())).unwrap();
+        wait(&mut || {
+            m.poll();
+            !m.is_active()
+        });
+        assert!(m.notice().unwrap().contains("the user cancelled"));
+    }
+
+    #[test]
     fn defaults_match_linux_settings() {
-        assert_eq!(ShortcutSpec::default_talk().format(), "Ctrl+Space");
+        assert_eq!(ShortcutSpec::default_talk().format(), DEFAULT_TALK);
+        assert_eq!(crate::settings::AppSettings::default().shortcut_talk, DEFAULT_TALK);
+        assert!(validate_shortcut(&ShortcutSpec::default_talk(), &[ShortcutSpec::default_open()]).is_none());
         assert_eq!(ShortcutSpec::fallback_talk().format(), "Ctrl+Shift+Space");
         assert_eq!(ShortcutSpec::default_open().format(), "Super+Shift+F");
     }
@@ -1252,7 +1414,7 @@ mod tests {
 
     #[test]
     fn warns_without_blocking_on_ctrl_space_and_allows_safe_combos() {
-        let talk = ShortcutSpec::default_talk();
+        let talk = ShortcutSpec::parse("Ctrl+Space").unwrap();
         let conflict = validate_shortcut(&talk, &[]).expect("Ctrl+Space should warn");
         assert!(!conflict.blocking, "Ctrl+Space warning must be non-blocking");
         assert!(is_allowed(&talk, &[]));

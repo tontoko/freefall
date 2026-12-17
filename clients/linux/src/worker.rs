@@ -612,7 +612,7 @@ fn connect_session(
                         Err(e) => {
                             let _ = upd_tx.send(UiUpdate::Status {
                                 status: ConnectionStatus::Unreachable,
-                                note: Some(e),
+                                note: Some(crate::with_cause(e, real.monitor_error)),
                                 provider: None,
                             });
                             return false;

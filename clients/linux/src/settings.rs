@@ -89,6 +89,13 @@ pub const PROVIDERS: &[ProviderSpec] = &[
         default_model: "anthropic/claude-haiku-5.5",
         key_env: Some("OPENROUTER_API_KEY"),
     },
+    // The user's ChatGPT plan through the signed-in Codex CLI; an empty model
+    // is Codex's own default.
+    ProviderSpec {
+        name: "chatgpt",
+        default_model: "",
+        key_env: None,
+    },
     ProviderSpec {
         name: "ollama",
         default_model: "qwen2.5vl:7b",
@@ -224,7 +231,7 @@ impl Default for AppSettings {
             tts_engine: TtsEngine::System,
             tts_voice: String::new(),
             tts_rate: 0.5,
-            shortcut_talk: "Ctrl+Space".to_string(),
+            shortcut_talk: crate::shortcuts::DEFAULT_TALK.to_string(),
             shortcut_open: "Super+Shift+F".to_string(),
             shortcut_stop: String::new(),
             launch_at_login: false,
@@ -311,5 +318,12 @@ mod tests {
         assert_eq!(provider_spec("openai").key_env, Some("OPENAI_API_KEY"));
         assert_eq!(provider_spec("ollama").key_env, None);
         assert_eq!(provider_spec("unknown").name, "fake");
+        let plan = provider_spec("chatgpt");
+        let s = AppSettings {
+            provider: plan.name.into(),
+            model: plan.default_model.into(),
+            ..AppSettings::default()
+        };
+        assert_eq!((s.provider_string().as_str(), plan.key_env), ("chatgpt:", None));
     }
 }

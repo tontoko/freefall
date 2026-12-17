@@ -135,7 +135,10 @@ pub fn open_onboarding_window(
     // Step 4: Voice
     let step4 = make_step_box(
         "Step 4 of 6 · Voice & spoken replies",
-        "Hold Ctrl+Space to talk, or keep voice 100% local with a Whisper server.",
+        &format!(
+            "Hold {} to talk, or keep voice 100% local with a Whisper server.",
+            settings.borrow().shortcut_talk
+        ),
     );
     let local_voice_sw = Switch::builder().active(settings.borrow().voice_local).build();
     let tts_sw = Switch::builder().active(settings.borrow().tts_enabled).build();

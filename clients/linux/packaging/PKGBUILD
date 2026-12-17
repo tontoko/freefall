@@ -10,7 +10,7 @@ depends=(
   'gtk4'
   'pipewire'
   'at-spi2-core'
-  'python>=3.11'
+  'python>=3.11' # the brain's own environment uses it: rebuild after a Python minor upgrade
   'xdg-desktop-portal'
 )
 optdepends=(
@@ -24,15 +24,15 @@ makedepends=(
   'cargo'
   'clang'
   'pkgconf'
-  'python-pip'
-  'python-build'
-  'python-installer'
-  'python-wheel'
-  'python-hatchling'
+  'git'
 )
+# makepkg's -flto turns the C helper in libspa into objects rust-lld cannot link.
+options=('!lto')
 provides=('freefall')
 conflicts=('freefall')
-source=("git+https://github.com/tontoko/freefall.git")
+# The checkout this PKGBUILD is in, at its current commit: a fixed URL would
+# build another branch than the one you are looking at.
+source=("freefall::git+file://$(realpath "$startdir/../../..")")
 sha256sums=('SKIP')
 
 build() {
@@ -41,15 +41,27 @@ build() {
     --manifest-path clients/Cargo.toml \
     -p freefall-linux \
     --features "pipewire,gui"
-  python -m build --wheel --no-isolation
 }
 
 package() {
   cd "$srcdir/freefall"
   install -Dm755 "clients/target/release/freefall-linux" "$pkgdir/usr/bin/freefall-linux"
   install -Dm755 "clients/target/release/freefall-linux-app" "$pkgdir/usr/bin/freefall-linux-app"
-  install -Dm644 "clients/linux/packaging/freefall.desktop" "$pkgdir/usr/share/applications/freefall.desktop"
+  # Named after the app id Freefall registers with the desktop portal.
+  install -Dm644 "clients/linux/packaging/freefall.desktop" "$pkgdir/usr/share/applications/ai.freefall.app.desktop"
   install -Dm644 "clients/linux/packaging/freefall.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/freefall.svg"
   install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-  python -m installer --destdir="$pkgdir" dist/*.whl
+  # The brain pins exact dependency versions, so it gets its own environment.
+  /usr/bin/python -m venv "$pkgdir/usr/lib/freefall/brain"
+  "$pkgdir/usr/lib/freefall/brain/bin/python" -m pip install --disable-pip-version-check \
+    --no-cache-dir --no-compile --only-binary ':all:' --no-binary freefall .
+  # Entry scripts and activate files name the build folder; only python is used.
+  find "$pkgdir/usr/lib/freefall/brain/bin" -type f -delete
+  find "$pkgdir/usr/lib/freefall/brain/bin" -type l ! -name 'python*' -delete
+  rm -f "$pkgdir"/usr/lib/freefall/brain/lib/python3*/site-packages/freefall-*.dist-info/direct_url.json
+  sed -i '/^command = /d' "$pkgdir/usr/lib/freefall/brain/pyvenv.cfg"
+  install -Dm755 /dev/stdin "$pkgdir/usr/bin/freefall" <<'EOF'
+#!/bin/sh
+exec /usr/lib/freefall/brain/bin/python -m freefall.cli "$@"
+EOF
 }

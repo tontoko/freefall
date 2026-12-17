@@ -217,7 +217,10 @@ pub fn run(fake_backends: bool, force_onboarding: bool, self_test: bool) -> i32 
                 }
             }
 
-            let _ = &sc_guard_poll;
+            if let Some(mgr) = sc_guard_poll.borrow_mut().as_mut() {
+                mgr.poll();
+                pop_poll.set_shortcut_notice(mgr.notice());
+            }
             while let Ok(sev) = sc_poll.borrow().try_recv() {
                 match sev {
                     GlobalShortcutEvent::TalkPressed => {

@@ -230,7 +230,7 @@ fn parse_streams(v: &Value) -> Vec<Stream> {
 
 /// BindShortcuts results: `shortcuts` is `a(sa{sv})`; each id with its
 /// `trigger_description` (empty when the compositor gives none).
-fn parse_shortcuts(v: &Value) -> Vec<(String, String)> {
+pub(crate) fn parse_shortcuts(v: &Value) -> Vec<(String, String)> {
     let v = if let Value::Value(inner) = v { &**inner } else { v };
     let Value::Array(items) = v else { return Vec::new() };
     let mut out = Vec::new();

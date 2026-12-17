@@ -11,6 +11,7 @@ use gtk4::{
     Separator, Switch, Window,
 };
 
+use crate::display::DisplayServer;
 use crate::history::HistoryStore;
 use crate::settings::{AppSettings, CaptureMode};
 use crate::worker::{ConnectionStatus, UiCommand};
@@ -20,6 +21,7 @@ pub struct PopoverWindow {
     status_label: Label,
     brain_banner: GtkBox,
     brain_note_label: Label,
+    shortcut_notice: Label,
     sending_label: Label,
     mic_btn: Button,
     live_switch: Switch,
@@ -31,6 +33,14 @@ pub struct PopoverWindow {
     steps_box: GtkBox,
     recent_box: GtkBox,
     listening: Rc<RefCell<bool>>,
+}
+
+/// The keys that stop everything: a Wayland client can not see a global Esc.
+fn stop_keys(server: DisplayServer) -> &'static str {
+    match server {
+        DisplayServer::Wayland => "Super+Alt+Esc",
+        _ => "Esc twice",
+    }
 }
 
 impl PopoverWindow {
@@ -146,12 +156,19 @@ impl PopoverWindow {
 
         // Talk hint
         let hint = Label::new(Some(&format!(
-            "Hold {} to talk · Esc twice stops everything",
-            settings.borrow().shortcut_talk
+            "Hold {} to talk · {} stops everything",
+            settings.borrow().shortcut_talk,
+            stop_keys(crate::display::detect(&|k| std::env::var(k).ok()))
         )));
         hint.add_css_class("ff-caption");
         hint.set_halign(gtk4::Align::Start);
         root.append(&hint);
+        let shortcut_notice = Label::new(None);
+        shortcut_notice.add_css_class("ff-status-warn");
+        shortcut_notice.set_halign(gtk4::Align::Start);
+        shortcut_notice.set_wrap(true);
+        shortcut_notice.set_visible(false);
+        root.append(&shortcut_notice);
 
         // Live mode toggle
         let live_row = GtkBox::new(Orientation::Horizontal, 8);
@@ -301,6 +318,7 @@ impl PopoverWindow {
             status_label,
             brain_banner,
             brain_note_label,
+            shortcut_notice,
             sending_label,
             mic_btn,
             live_switch,
@@ -350,6 +368,15 @@ impl PopoverWindow {
         }
         self.sending_label.set_text(&disclosure_line(settings));
         self.mode_dd.set_selected(mode_to_index(settings.mode));
+    }
+
+    /// Shortcut problems have their own line: connecting clears the banner.
+    pub fn set_shortcut_notice(&self, notice: Option<&str>) {
+        let text = notice.unwrap_or("");
+        if self.shortcut_notice.text() != text {
+            self.shortcut_notice.set_text(text);
+            self.shortcut_notice.set_visible(!text.is_empty());
+        }
     }
 
     pub fn set_listening(&self, on: bool) {

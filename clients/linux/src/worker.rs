@@ -592,18 +592,6 @@ fn connect_session(
         return false;
     }
 
-    let transport = match WsTransport::connect(&settings.brain_url, Duration::from_secs(5)) {
-        Ok(t) => t,
-        Err(e) => {
-            let _ = upd_tx.send(UiUpdate::Status {
-                status: ConnectionStatus::Unreachable,
-                note: Some(e),
-                provider: None,
-            });
-            return false;
-        }
-    };
-
     let private_opt = if settings.capture_mode == CaptureMode::App && !settings.private_app.trim().is_empty() {
         Some(settings.private_app.trim())
     } else {
@@ -648,6 +636,21 @@ fn connect_session(
                     return false;
                 }
             }
+        }
+    };
+
+    // Connect only after the backends are up: on Wayland the user may take up to
+    // 120 s in the screen picker, and the brain drops a connection that sends no
+    // session.create within 10 s.
+    let transport = match WsTransport::connect(&settings.brain_url, Duration::from_secs(5)) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = upd_tx.send(UiUpdate::Status {
+                status: ConnectionStatus::Unreachable,
+                note: Some(e),
+                provider: None,
+            });
+            return false;
         }
     };
 

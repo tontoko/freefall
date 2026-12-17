@@ -190,6 +190,15 @@ fn xvfb_end_to_end() {
         seen.iter().all(|u| u.tag == EVENT_TAG),
         "XTest input is tagged as the agent's: {seen:?}"
     );
+    // After XTestInput::post returns, the RAII InjectedScope must have cleared
+    // in_flight so the confirmation pill is not permanently blocked after the guard window.
+    std::thread::sleep(Duration::from_millis(320));
+    assert!(
+        !freefall_linux::own_windows::is_injected_recent(
+            freefall_linux::own_windows::DEFAULT_INJECTED_WINDOW_MS
+        ),
+        "XTestInput::post leaked in_flight injected-input guard"
+    );
 
     // 7. The whole client against the real brain (fake model), Private mode.
     if let Ok(python) = std::env::var("FREEFALL_PYTHON") {

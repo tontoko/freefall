@@ -230,7 +230,7 @@ fn parse_streams(v: &Value) -> Vec<Stream> {
 
 /// BindShortcuts results: `shortcuts` is `a(sa{sv})`; each id with its
 /// `trigger_description` (empty when the compositor gives none).
-fn parse_shortcuts(v: &Value) -> Vec<(String, String)> {
+pub(crate) fn parse_shortcuts(v: &Value) -> Vec<(String, String)> {
     let v = if let Value::Value(inner) = v { &**inner } else { v };
     let Value::Array(items) = v else { return Vec::new() };
     let mut out = Vec::new();
@@ -431,7 +431,9 @@ impl Input for RemoteInput {
         let s = &self.session;
         let handle = ObjectPath::from(&s.handle);
         let origin = s.stream.position.unwrap_or([0, 0]);
+        let _injected = crate::own_windows::InjectedScope::enter();
         for op in input::ops(events)? {
+            crate::own_windows::mark_injected();
             match op {
                 Op::Motion { x, y } => s.notify(
                     "NotifyPointerMotionAbsolute",

@@ -16,8 +16,8 @@ ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 OUT="$ROOT/.scratch/appimage"
 CACHE="$OUT/cache"
 APPDIR="$OUT/Freefall.AppDir"
-FEATURES="--features pipewire"
-[ "${1:-}" = "--no-pipewire" ] && FEATURES=""
+FEATURES="--features pipewire,gui"
+[ "${1:-}" = "--no-pipewire" ] && FEATURES="--features gui"
 
 if [ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ]; then
   echo "build-appimage.sh runs on Linux x86_64 only" >&2
@@ -60,6 +60,7 @@ echo "2/6 AppDir"
 rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/bin"
 install -m 0755 "$CARGO_TARGET_DIR/release/freefall-linux" "$APPDIR/usr/bin/freefall-linux"
+install -m 0755 "$CARGO_TARGET_DIR/release/freefall-linux-app" "$APPDIR/usr/bin/freefall-linux-app"
 install -m 0755 "$ROOT/clients/linux/packaging/AppRun" "$APPDIR/AppRun"
 install -m 0644 "$ROOT/clients/linux/packaging/freefall.desktop" "$APPDIR/freefall.desktop"
 install -m 0644 "$ROOT/clients/linux/packaging/freefall.svg" "$APPDIR/freefall.svg"

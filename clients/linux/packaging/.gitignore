@@ -1,0 +1,5 @@
+# makepkg
+/freefall/
+/src/
+/pkg/
+*.pkg.tar.zst

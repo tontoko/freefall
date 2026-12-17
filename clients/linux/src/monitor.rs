@@ -50,7 +50,8 @@ pub fn is_xtest_device(name: &str) -> bool {
 
 /// Shortcut id bound through the GlobalShortcuts portal.
 pub const STOP_SHORTCUT_ID: &str = "freefall-stop";
-pub const STOP_SHORTCUT_TRIGGER: &str = "LOGO+Escape";
+/// Not plain Super+Esc: KDE Plasma opens its System Monitor with that.
+pub const STOP_SHORTCUT_TRIGGER: &str = "LOGO+ALT+Escape";
 
 /// What the OS side sends to the session.
 #[derive(Debug, Clone, PartialEq)]

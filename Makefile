@@ -145,6 +145,14 @@ check-linux:
 e2e-linux: venv
 	FREEFALL_PYTHON=$(abspath $(PY)) clients/linux/scripts/e2e.sh
 
+# Linux desktop app (GTK4 + tray + overlay + onboarding + settings + voice/TTS).
+linux-app: venv
+	cargo build --locked --release --manifest-path $(CLIENTS) -p freefall-linux --features gui
+
+# Linux desktop app with PipeWire Wayland screen capture enabled (needs libpipewire >= 1.0).
+linux-app-wayland: venv
+	cargo build --locked --release --manifest-path $(CLIENTS) -p freefall-linux --features pipewire,gui
+
 # Linux x86_64 only: builds .scratch/appimage/Freefall-x86_64.AppImage. Never publishes.
 appimage-linux:
 	clients/linux/packaging/build-appimage.sh

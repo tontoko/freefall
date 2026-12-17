@@ -175,6 +175,95 @@ impl X11 {
             .collect()
     }
 
+    fn wm_class(&self, id: Window) -> Option<String> {
+        let raw = self
+            .conn
+            .get_property(false, id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.value)?;
+        let parts: Vec<String> = raw
+            .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" "))
+        }
+    }
+
+    /// Root-coordinate rectangles `[x, y, w, h]` of visible top-level windows
+    /// belonging to Freefall itself (matched by PID or `WM_CLASS`).
+    fn own_window_rects(&self) -> Vec<[i32; 4]> {
+        let mut ids = self.prop32(self.root, self.atoms.client_list_stacking, AtomEnum::WINDOW, 4096);
+        if ids.is_empty() {
+            ids = self.prop32(self.root, self.atoms.client_list, AtomEnum::WINDOW, 4096);
+        }
+        let managed = !ids.is_empty();
+        let children = self
+            .conn
+            .query_tree(self.root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|t| t.children)
+            .unwrap_or_default();
+        let mut seen: HashSet<Window> = ids.iter().copied().collect();
+        for c in children {
+            if seen.contains(&c) {
+                continue;
+            }
+            let extra = if managed {
+                self.conn
+                    .get_window_attributes(c)
+                    .ok()
+                    .and_then(|a| a.reply().ok())
+                    .is_some_and(|a| a.override_redirect)
+            } else {
+                true
+            };
+            if extra {
+                ids.push(c);
+                seen.insert(c);
+            }
+        }
+        let mut rects = Vec::new();
+        for id in ids {
+            let Some(w) = self.describe(id) else { continue };
+            if !w.viewable || w.hidden {
+                continue;
+            }
+            let wm_class = self
+                .wm_class(w.id)
+                .or_else(|| (w.frame != w.id).then(|| self.wm_class(w.frame)).flatten());
+            if !crate::own_windows::is_own_window(w.pid, wm_class.as_deref()) {
+                continue;
+            }
+            // Prefer the WM frame geometry when decorated so titlebars/borders are masked too.
+            let rect = if w.frame != w.id {
+                self.conn
+                    .get_geometry(w.frame)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .and_then(|geo| {
+                        let at = self
+                            .conn
+                            .translate_coordinates(w.frame, self.root, 0, 0)
+                            .ok()?
+                            .reply()
+                            .ok()?;
+                        Some([at.dst_x as i32, at.dst_y as i32, geo.width as i32, geo.height as i32])
+                    })
+                    .unwrap_or(w.rect)
+            } else {
+                w.rect
+            };
+            rects.push(rect);
+        }
+        rects
+    }
+
     /// Monitors from RandR, primary first; the whole screen without RandR.
     pub fn monitors(&self) -> Vec<[f64; 4]> {
         let mut out: Vec<(bool, [f64; 4])> = self
@@ -432,9 +521,25 @@ impl X11Capture {
     fn full(&self, plan: &CapturePlan) -> Result<Canvas, String> {
         let [x, y, w, h] = plan.region.map(|v| v.round() as i64);
         let root_visual = self.x.conn.setup().roots[self.x.screen].root_visual;
-        let rgb = self
+        let mut rgb = self
             .x
             .image(self.x.root, root_visual, x as i16, y as i16, w as u16, h as u16)?;
+        if !crate::own_windows::let_model_see_freefall() {
+            let rects: Vec<[i32; 4]> = self
+                .x
+                .own_window_rects()
+                .into_iter()
+                .map(|[rx, ry, rw, rh]| {
+                    [
+                        rx.saturating_sub(x as i32),
+                        ry.saturating_sub(y as i32),
+                        rw,
+                        rh,
+                    ]
+                })
+                .collect();
+            crate::own_windows::mask_own_rects_rgb(&mut rgb, w as u32, h as u32, &rects);
+        }
         Ok(Canvas {
             width: w as u32,
             height: h as u32,
@@ -689,33 +794,45 @@ impl Input for XTestInput {
         if self.user_holds_modifier()? {
             return Err("bad_command: the user holds a modifier key".into());
         }
-        for op in input::ops(events)? {
-            match op {
-                Op::Motion { x, y } => {
-                    self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x.floor() as i16, y.floor() as i16)?;
-                }
-                Op::Button { button, press } => {
-                    let kind = if press {
-                        xproto::BUTTON_PRESS_EVENT
-                    } else {
-                        xproto::BUTTON_RELEASE_EVENT
-                    };
-                    self.fake(kind, keysyms::x_button(button), 0, 0)?;
-                }
-                Op::Scroll { x_button, count } => {
-                    for _ in 0..count {
-                        self.fake(xproto::BUTTON_PRESS_EVENT, x_button, 0, 0)?;
-                        self.fake(xproto::BUTTON_RELEASE_EVENT, x_button, 0, 0)?;
+        let ops = input::ops(events)?;
+        let _injected = crate::own_windows::InjectedScope::enter();
+        let res = (|| -> Result<(), String> {
+            for op in ops {
+                match op {
+                    Op::Motion { x, y } => {
+                        crate::own_windows::mark_injected();
+                        self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x.floor() as i16, y.floor() as i16)?;
+                    }
+                    Op::Button { button, press } => {
+                        crate::own_windows::mark_injected();
+                        let kind = if press {
+                            xproto::BUTTON_PRESS_EVENT
+                        } else {
+                            xproto::BUTTON_RELEASE_EVENT
+                        };
+                        self.fake(kind, keysyms::x_button(button), 0, 0)?;
+                    }
+                    Op::Scroll { x_button, count } => {
+                        for _ in 0..count {
+                            crate::own_windows::mark_injected();
+                            self.fake(xproto::BUTTON_PRESS_EVENT, x_button, 0, 0)?;
+                            self.fake(xproto::BUTTON_RELEASE_EVENT, x_button, 0, 0)?;
+                        }
+                    }
+                    Op::Key { keysym, press } => {
+                        crate::own_windows::mark_injected();
+                        self.key(keysym, press)?;
+                    }
+                    Op::Sleep { ms } => {
+                        self.x.conn.flush().map_err(e)?;
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
                     }
                 }
-                Op::Key { keysym, press } => self.key(keysym, press)?,
-                Op::Sleep { ms } => {
-                    self.x.conn.flush().map_err(e)?;
-                    std::thread::sleep(std::time::Duration::from_millis(ms));
-                }
             }
-        }
-        self.x.conn.sync().map_err(e)?;
+            self.x.conn.sync().map_err(e)?;
+            Ok(())
+        })();
+        res?;
         Ok("hid-events")
     }
 }

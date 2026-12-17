@@ -1,8 +1,9 @@
 [Desktop Entry]
 Type=Application
 Name=Freefall
-Comment=Open-source computer-use agent: full screen by default, Private mode for one app
-Exec=freefall
+Comment=Open-source voice and screen agent for Linux (X11 and Wayland)
+Exec=freefall-linux-app
 Icon=freefall
-Terminal=true
-Categories=Utility;
+Terminal=false
+Categories=Utility;Accessibility;
+StartupWMClass=run.freefall.Freefall

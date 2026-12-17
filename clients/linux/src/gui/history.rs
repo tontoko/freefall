@@ -4,6 +4,7 @@ use gtk4::prelude::*;
 use gtk4::{Application, Box as GtkBox, Button, Label, Orientation, ScrolledWindow, Separator, Window};
 
 use crate::history::HistoryStore;
+use crate::share;
 
 pub fn open_history_window(app: &Application) {
     let win = Window::builder()
@@ -75,9 +76,36 @@ fn populate_history(container: &GtkBox) {
         let badge = Label::new(Some(&format!("{} · {}", item.mode, item.status)));
         badge.add_css_class("ff-caption");
 
+        let share_btn = Button::with_label("Share card");
+        let share_status = Label::new(None);
+        share_status.add_css_class("ff-caption");
+        share_status.set_halign(gtk4::Align::Start);
+        share_status.set_visible(false);
+        {
+            let item_c = item.clone();
+            let st_c = share_status.clone();
+            share_btn.connect_clicked(move |_| match share::share_run(&item_c, true) {
+                Ok(res) => {
+                    let clip = if res.clipboard_backend.is_some() {
+                        " & copied to clipboard"
+                    } else {
+                        ""
+                    };
+                    st_c.set_text(&format!("Saved to {}{}", res.path.display(), clip));
+                    st_c.set_visible(true);
+                }
+                Err(e) => {
+                    st_c.set_text(&format!("Share failed: {e}"));
+                    st_c.set_visible(true);
+                }
+            });
+        }
+
         top.append(&req);
         top.append(&badge);
+        top.append(&share_btn);
         card.append(&top);
+        card.append(&share_status);
 
         if !item.summary.is_empty() {
             let sum = Label::new(Some(&item.summary));

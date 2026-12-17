@@ -18,7 +18,11 @@ use crate::brain::BrainManager;
 use crate::history::{HistoryItem, HistoryStore};
 use crate::memory::MemoryStore;
 use crate::settings::{AppSettings, CaptureMode};
+use crate::instant;
+use crate::own_windows;
+use crate::routines::RoutineStore;
 use crate::tts::SpeechPlayer;
+use crate::whisper::{self, ManagedWhisperServer};
 
 pub const APP_CLIENT_NAME: &str = concat!(
     "freefall-linux-app/",
@@ -60,6 +64,9 @@ pub enum UiCommand {
     ClearDrawings,
     UpdateSettings(AppSettings),
     SyncMemory,
+    SyncRoutines,
+    StartLocalWhisper,
+    StopLocalWhisper,
     PlayTestSpeech,
     Shutdown,
 }
@@ -88,6 +95,13 @@ pub enum UiUpdate {
     ConfirmDismissed(String),
     InkDraw(InkDraw),
     InkClear,
+    BuddyFlyTo {
+        x: f64,
+        y: f64,
+        click: bool,
+    },
+    Bubble(String),
+    WhisperStatus(String),
     TaskFinished {
         request: String,
         status: String,
@@ -124,11 +138,16 @@ fn run_worker(
     let mut audio_player = AudioPlayer::new();
     let mut speech = SpeechPlayer::new();
     let memory = MemoryStore::default_store();
+    let routines = RoutineStore::default_store();
     let history = HistoryStore::default_store();
+    let mut whisper_srv: Option<ManagedWhisperServer> = None;
+    own_windows::set_let_model_see_freefall(settings.let_model_see_freefall);
 
     let mut active_request: Option<String> = None;
     let mut active_steps: Vec<String> = Vec::new();
     let mut live_on = false;
+    let mut using_fake_fallback = false;
+    let mut was_stopped = false;
     let mut last_capture = Instant::now() - Duration::from_secs(10);
 
     loop {
@@ -141,6 +160,9 @@ fn run_worker(
                     }
                     audio_player.stop();
                     speech.stop();
+                    if let Some(mut w) = whisper_srv.take() {
+                        w.stop();
+                    }
                     brain.stop();
                     return;
                 }
@@ -149,19 +171,44 @@ fn run_worker(
                         || new_s.model != settings.model
                         || new_s.decider != settings.decider
                         || new_s.voice_local != settings.voice_local
+                        || new_s.voice_local_url != settings.voice_local_url
                         || new_s.voice_language != settings.voice_language;
+                    let needs_reconnect = new_s.capture_mode != settings.capture_mode
+                        || new_s.private_app != settings.private_app
+                        || new_s.brain_url != settings.brain_url
+                        || new_s.drawings_visible != settings.drawings_visible;
+                    let memory_changed = new_s.memory_enabled != settings.memory_enabled;
                     settings = new_s;
+                    own_windows::set_let_model_see_freefall(settings.let_model_see_freefall);
+                    if let Some(c) = client.as_mut() {
+                        c.cfg.confirm = if settings.confirm_risky {
+                            ConfirmPolicy::Interactive
+                        } else {
+                            ConfirmPolicy::Approve
+                        };
+                        if memory_changed {
+                            let summary = if settings.memory_enabled {
+                                memory.load().summary()
+                            } else {
+                                String::new()
+                            };
+                            let _ = c.send_memory(&summary);
+                        }
+                    }
                     if needs_restart && settings.auto_start_brain {
                         client = None;
-                        connect_session(&mut brain, &settings, fake_backends, &memory, &upd_tx, &mut client, true);
+                        using_fake_fallback = connect_session(&mut brain, &settings, fake_backends, &memory, &routines, &upd_tx, &mut client, true);
+                    } else if needs_reconnect && client.is_some() {
+                        client = None;
+                        using_fake_fallback = connect_session(&mut brain, &settings, fake_backends, &memory, &routines, &upd_tx, &mut client, false);
                     }
                 }
                 UiCommand::Connect => {
-                    connect_session(&mut brain, &settings, fake_backends, &memory, &upd_tx, &mut client, false);
+                    using_fake_fallback = connect_session(&mut brain, &settings, fake_backends, &memory, &routines, &upd_tx, &mut client, false);
                 }
                 UiCommand::RestartBrainAndConnect => {
                     client = None;
-                    connect_session(&mut brain, &settings, fake_backends, &memory, &upd_tx, &mut client, true);
+                    using_fake_fallback = connect_session(&mut brain, &settings, fake_backends, &memory, &routines, &upd_tx, &mut client, true);
                 }
                 UiCommand::Ask(text) => {
                     let trimmed = text.trim().to_string();
@@ -169,10 +216,63 @@ fn run_worker(
                         continue;
                     }
                     if client.is_none() {
-                        connect_session(&mut brain, &settings, fake_backends, &memory, &upd_tx, &mut client, false);
+                        using_fake_fallback = connect_session(&mut brain, &settings, fake_backends, &memory, &routines, &upd_tx, &mut client, false);
                     }
                     if let Some(c) = client.as_mut() {
                         c.reset_stop();
+                        // Model-free Instant Command fast path (macOS parity):
+                        // runs through core's exact mode/consent/private safety gates.
+                        let _ = c.capture_once();
+                        last_capture = Instant::now();
+                        let center = c.viewport_center();
+                        if let Some(matched) = instant::match_instant(&trimmed, center) {
+                            let mut steps_done = Vec::new();
+                            let mut first_err: Option<String> = None;
+                            for line in &matched.commands {
+                                match c.run_local_command(line) {
+                                    Ok(_) => {
+                                        steps_done.push(line.clone());
+                                        let _ = upd_tx.send(UiUpdate::Step(line.clone()));
+                                    }
+                                    Err(e) => {
+                                        first_err = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            if first_err.is_none() {
+                                let is_dry = settings.mode.posts_nothing();
+                                let summary = if is_dry {
+                                    format!("Dry-run planned: {}", matched.summary)
+                                } else {
+                                    matched.summary.clone()
+                                };
+                                let status = if is_dry { "dry-run" } else { "instant" };
+                                let _ = upd_tx.send(UiUpdate::Answer(summary.clone()));
+                                let _ = upd_tx.send(UiUpdate::Bubble(summary.clone()));
+                                let _ = upd_tx.send(UiUpdate::BuddyState(BuddyState::Done));
+                                let _ = history.append(HistoryItem {
+                                    timestamp: unix_now(),
+                                    request: trimmed.clone(),
+                                    mode: settings.mode.as_str().into(),
+                                    status: status.into(),
+                                    summary: summary.clone(),
+                                    steps: steps_done,
+                                });
+                                let _ = upd_tx.send(UiUpdate::TaskFinished {
+                                    request: trimmed,
+                                    status: status.into(),
+                                    summary,
+                                });
+                                continue;
+                            } else if !steps_done.is_empty() {
+                                // Never fall through to the LLM after partial local execution.
+                                let err = first_err.unwrap_or_else(|| "instant command failed".into());
+                                let _ = upd_tx.send(UiUpdate::Error(format!("Instant command stopped: {err}")));
+                                let _ = upd_tx.send(UiUpdate::BuddyState(BuddyState::Error));
+                                continue;
+                            }
+                        }
                         let _ = c.capture_once();
                         last_capture = Instant::now();
                         match c.send_text(&trimmed) {
@@ -224,9 +324,30 @@ fn run_worker(
                     }
                 }
                 UiCommand::SetMode { mode, drive_consent } => {
+                    let prev_mode = settings.mode;
+                    if mode == Mode::Drive && !drive_consent {
+                        let _ = upd_tx.send(UiUpdate::Error(
+                            "Drive mode requires enabling Allow Drive mode in Safety.".into(),
+                        ));
+                        continue;
+                    }
                     settings.mode = mode;
                     settings.drive_consent = drive_consent;
-                    if let Some(c) = client.as_mut() {
+                    let needs_rebuild = (prev_mode == Mode::Drive) != (mode == Mode::Drive)
+                        || (using_fake_fallback && !mode.posts_nothing());
+                    if needs_rebuild && client.is_some() {
+                        client = None;
+                        using_fake_fallback = connect_session(
+                            &mut brain,
+                            &settings,
+                            fake_backends,
+                            &memory,
+                            &routines,
+                            &upd_tx,
+                            &mut client,
+                            false,
+                        );
+                    } else if let Some(c) = client.as_mut() {
                         let _ = c.set_mode(mode, drive_consent);
                     }
                 }
@@ -239,7 +360,7 @@ fn run_worker(
                         continue;
                     }
                     if on && client.is_none() {
-                        connect_session(&mut brain, &settings, fake_backends, &memory, &upd_tx, &mut client, false);
+                        using_fake_fallback = connect_session(&mut brain, &settings, fake_backends, &memory, &routines, &upd_tx, &mut client, false);
                     }
                     if let Some(c) = client.as_mut() {
                         if on {
@@ -312,6 +433,45 @@ fn run_worker(
                         let _ = c.send_memory(&summary);
                     }
                 }
+                UiCommand::SyncRoutines => {
+                    if let Some(c) = client.as_mut() {
+                        let payload = routines.to_wire_payload();
+                        let _ = c.send_routines(&payload);
+                    }
+                }
+                UiCommand::StartLocalWhisper => {
+                    if whisper::is_server_healthy(&settings.voice_local_url) {
+                        let _ = upd_tx.send(UiUpdate::WhisperStatus(format!(
+                            "Local Whisper already running at {}",
+                            settings.voice_local_url
+                        )));
+                    } else if let Some(model) = whisper::list_local_models().into_iter().next() {
+                        match ManagedWhisperServer::start_default(&model) {
+                            Ok(srv) => {
+                                let url = srv.url();
+                                whisper_srv = Some(srv);
+                                let _ = upd_tx.send(UiUpdate::WhisperStatus(format!(
+                                    "Started local Whisper at {url}"
+                                )));
+                            }
+                            Err(e) => {
+                                let _ = upd_tx.send(UiUpdate::Error(format!("Whisper start failed: {e}")));
+                            }
+                        }
+                    } else {
+                        let _ = upd_tx.send(UiUpdate::Error(
+                            "No local Whisper model (.bin/.gguf) found in ~/.local/share/freefall/whisper/".into(),
+                        ));
+                    }
+                }
+                UiCommand::StopLocalWhisper => {
+                    if let Some(mut w) = whisper_srv.take() {
+                        w.stop();
+                        let _ = upd_tx.send(UiUpdate::WhisperStatus("Stopped local Whisper.".into()));
+                    } else {
+                        let _ = upd_tx.send(UiUpdate::WhisperStatus("Local Whisper is not managed by Freefall.".into()));
+                    }
+                }
                 UiCommand::PlayTestSpeech => {
                     speech.speak("Freefall is ready on Linux.", &settings);
                 }
@@ -372,6 +532,21 @@ fn run_worker(
                 }
             }
 
+            // If Esc x2 tripped KillAll inside `pump()`, notify UI to dismiss pill & clear ink.
+            if let Some(c) = client.as_ref() {
+                let now_stopped = c.stopped();
+                if now_stopped && !was_stopped {
+                    speech.stop();
+                    audio_player.stop();
+                    live_on = false;
+                    let _ = upd_tx.send(UiUpdate::ConfirmDismissed("*".into()));
+                    let _ = upd_tx.send(UiUpdate::InkClear);
+                    let _ = upd_tx.send(UiUpdate::LiveState { on: false, detail: None });
+                    let _ = upd_tx.send(UiUpdate::BuddyState(BuddyState::Idle));
+                }
+                was_stopped = now_stopped;
+            }
+
             // Play any incoming Live voice PCM16 audio chunks.
             if let Some(c) = client.as_mut() {
                 while let Some(pcm) = c.voice_out.pop_front() {
@@ -392,10 +567,11 @@ fn connect_session(
     settings: &AppSettings,
     fake_backends: bool,
     memory: &MemoryStore,
+    routines: &RoutineStore,
     upd_tx: &Sender<UiUpdate>,
     client_slot: &mut Option<Client<WsTransport>>,
     restart: bool,
-) {
+) -> bool {
     let _ = upd_tx.send(UiUpdate::Status {
         status: ConnectionStatus::Connecting,
         note: Some("Starting or connecting to the brain...".into()),
@@ -413,7 +589,7 @@ fn connect_session(
             note: Some(e),
             provider: None,
         });
-        return;
+        return false;
     }
 
     let transport = match WsTransport::connect(&settings.brain_url, Duration::from_secs(5)) {
@@ -424,7 +600,7 @@ fn connect_session(
                 note: Some(e),
                 provider: None,
             });
-            return;
+            return false;
         }
     };
 
@@ -434,14 +610,33 @@ fn connect_session(
         None
     };
 
+    let mut used_fake_fallback = false;
     let (backends, target, monitor) = if fake_backends {
         (fakes::backends(private_opt.map(|_| FAKE_TARGET)).0, private_opt.map(|_| FAKE_TARGET), None)
     } else {
         match crate::real_backends(settings.mode, private_opt) {
-            Ok(real) => (real.backends, real.target, real.monitor),
+            Ok(real) => {
+                let monitor = if settings.mode.posts_nothing() {
+                    real.monitor
+                } else {
+                    match crate::require_monitor(settings.mode, real.monitor) {
+                        Ok(m) => Some(m),
+                        Err(e) => {
+                            let _ = upd_tx.send(UiUpdate::Status {
+                                status: ConnectionStatus::Unreachable,
+                                note: Some(e),
+                                provider: None,
+                            });
+                            return false;
+                        }
+                    }
+                };
+                (real.backends, real.target, monitor)
+            }
             Err(e) => {
                 // Fall back gracefully to fake capture in dry-run if display server isn't ready.
                 if settings.mode.posts_nothing() {
+                    used_fake_fallback = true;
                     let _ = upd_tx.send(UiUpdate::Error(format!("Backend fallback ({e})")));
                     (fakes::backends(private_opt.map(|_| FAKE_TARGET)).0, private_opt.map(|_| FAKE_TARGET), None)
                 } else {
@@ -450,7 +645,7 @@ fn connect_session(
                         note: Some(e),
                         provider: None,
                     });
-                    return;
+                    return false;
                 }
             }
         }
@@ -464,7 +659,7 @@ fn connect_session(
     } else {
         ConfirmPolicy::Approve
     };
-    cfg.extra_capabilities = vec!["live".into(), "draw".into(), "voice.out".into()];
+    cfg.extra_capabilities = vec!["live".into(), "draw".into(), "voice.out".into(), "routines".into()];
     if settings.drawings_visible {
         cfg.extra_capabilities.push("draw.visible".into());
     }
@@ -488,6 +683,10 @@ fn connect_session(
                     let _ = c.send_memory(&sum);
                 }
             }
+            let r_payload = routines.to_wire_payload();
+            if r_payload.get("routines").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()) {
+                let _ = c.send_routines(&r_payload);
+            }
             let _ = upd_tx.send(UiUpdate::Status {
                 status: ConnectionStatus::Connected,
                 note: None,
@@ -504,6 +703,7 @@ fn connect_session(
             });
         }
     }
+    used_fake_fallback
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -554,12 +754,21 @@ fn handle_brain_event(
         BrainEvent::Commands(batch) => {
             let _ = upd_tx.send(UiUpdate::BuddyState(BuddyState::Acting));
             for cmd in batch.cmds {
+                if let Some(t) = cmd.target {
+                    let is_click = cmd.line.starts_with("click") || cmd.line.starts_with("double") || cmd.line.starts_with("right");
+                    let _ = upd_tx.send(UiUpdate::BuddyFlyTo {
+                        x: t.x,
+                        y: t.y,
+                        click: is_click,
+                    });
+                }
                 active_steps.push(cmd.line.clone());
                 let _ = upd_tx.send(UiUpdate::Step(cmd.line));
             }
         }
         BrainEvent::Say(s) => {
             let _ = upd_tx.send(UiUpdate::Answer(s.text.clone()));
+            let _ = upd_tx.send(UiUpdate::Bubble(s.text.clone()));
             if settings.tts_enabled {
                 speech.speak(&s.text, settings);
             }
@@ -584,6 +793,7 @@ fn handle_brain_event(
         }
         BrainEvent::LiveTranscript(lt) => {
             if lt.role == "agent" && !lt.text.trim().is_empty() {
+                let _ = upd_tx.send(UiUpdate::Bubble(lt.text.clone()));
                 let _ = upd_tx.send(UiUpdate::Answer(lt.text));
             }
         }

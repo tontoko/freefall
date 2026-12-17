@@ -30,12 +30,21 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
     let exec = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "freefall-linux-app".to_string());
+    if exec.contains('\n') || exec.contains('\r') {
+        return Err("Executable path contains invalid newline characters".into());
+    }
+    let escaped_exec = exec
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('`', "\\`")
+        .replace('$', "\\$")
+        .replace('%', "%%");
     let desktop = format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=Freefall\n\
          Comment=Voice and screen agent for Linux\n\
-         Exec=\"{exec}\"\n\
+         Exec=\"{escaped_exec}\"\n\
          Icon=freefall\n\
          Terminal=false\n\
          Categories=Utility;Accessibility;\n\

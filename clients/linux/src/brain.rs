@@ -115,7 +115,7 @@ impl BrainManager {
                 }
             }
         }
-        if settings.voice_local && !settings.voice_local_url.trim().is_empty() {
+        if settings.voice_local && crate::whisper::parse_server_url(&settings.voice_local_url).is_some() {
             cmd.env("FREEFALL_VOICE_LOCAL_URL", settings.voice_local_url.trim());
         }
         if !settings.voice_language.trim().is_empty() {

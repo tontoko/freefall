@@ -261,6 +261,67 @@ impl<T: Transport> Client<T> {
         self.send(ev::MEMORY_SET, &MemorySet { text: trimmed })
     }
 
+    /// Sync local user routines to the brain session (`routines.set`).
+    pub fn send_routines(&mut self, payload: &Value) -> Result<(), String> {
+        self.send(ev::ROUTINES_SET, payload)
+    }
+
+    /// Insert a drafted answer into the focused field (`answer.insert`).
+    pub fn send_answer_insert(&mut self, text: &str) -> Result<(), String> {
+        self.send(ev::ANSWER_INSERT, &json!({ "text": text }))
+    }
+
+    /// Activate, dismiss, or finish a brain task (`task.activate`, `task.dismiss`, `task.finish`).
+    pub fn activate_task(&mut self, task_id: Value) -> Result<(), String> {
+        self.send(ev::TASK_ACTIVATE, &json!({ "task_id": task_id }))
+    }
+
+    pub fn dismiss_task(&mut self, task_id: Value) -> Result<(), String> {
+        self.send(ev::TASK_DISMISS, &json!({ "task_id": task_id }))
+    }
+
+    pub fn finish_task(&mut self, task_id: Value) -> Result<(), String> {
+        self.send(ev::TASK_FINISH, &json!({ "task_id": task_id }))
+    }
+
+    /// Approximate center of the primary display in points (used by model-free instant commands).
+    pub fn viewport_center(&self) -> (i32, i32) {
+        if let Some((_, m)) = self.frames.back() {
+            let cx = (m.frame[0] as f64 / 2.0).round() as i32;
+            let cy = (m.frame[1] as f64 / 2.0).round() as i32;
+            if cx > 0 && cy > 0 {
+                return (cx, cy);
+            }
+        }
+        if let Some(d) = self.b.capture.displays().first() {
+            return (
+                (d.width_pt / 2.0).round() as i32,
+                (d.height_pt / 2.0).round() as i32,
+            );
+        }
+        (640, 400)
+    }
+
+    /// Execute a local model-free Instant Command line through the exact same
+    /// mode, consent, private-scope, and kill-switch safety gates as brain commands.
+    pub fn run_local_command(&mut self, line: &str) -> Result<Value, String> {
+        if self.frames.is_empty() {
+            let _ = self.capture_once();
+        }
+        let seq = self.frames.back().map(|(s, _)| *s);
+        self.ids += 1;
+        let cmd = WireCommand {
+            cmd_id: format!("instant_{}", self.ids),
+            line: line.to_string(),
+            seq,
+            frame_seq: seq,
+            mode: Some(self.cfg.mode),
+            target: None,
+            element: None,
+        };
+        self.run(&cmd)
+    }
+
     /// Notify the brain that the user cleared or dismissed on-screen drawings.
     pub fn send_draw_event(&mut self, kind: &str, ids: Option<Vec<String>>) -> Result<(), String> {
         self.send(
@@ -796,6 +857,16 @@ impl<T: Transport> Client<T> {
             Decision::Interrupt => NackScope::UserInput,
             Decision::KillAll => {
                 self.stopped = true;
+                let pending: Vec<ConfirmRequest> = self.pending_confirms.drain(..).collect();
+                for p in pending {
+                    let _ = self.send(
+                        ev::CONFIRM_REPLY,
+                        &ConfirmReply {
+                            confirm_id: p.confirm_id,
+                            approved: false,
+                        },
+                    );
+                }
                 NackScope::Escape
             }
         };

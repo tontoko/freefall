@@ -431,7 +431,9 @@ impl Input for RemoteInput {
         let s = &self.session;
         let handle = ObjectPath::from(&s.handle);
         let origin = s.stream.position.unwrap_or([0, 0]);
+        let _injected = crate::own_windows::InjectedScope::enter();
         for op in input::ops(events)? {
+            crate::own_windows::mark_injected();
             match op {
                 Op::Motion { x, y } => s.notify(
                     "NotifyPointerMotionAbsolute",

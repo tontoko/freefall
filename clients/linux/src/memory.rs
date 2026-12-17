@@ -134,11 +134,19 @@ impl AppNotes {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        home.join(".freefall").join("app_notes.json")
+        home.join(".freefall").join("app-notes.json")
     }
 
     pub fn load() -> Self {
-        Self::load_from(&Self::default_path())
+        let primary = Self::default_path();
+        if primary.exists() {
+            return Self::load_from(&primary);
+        }
+        let legacy = primary.with_file_name("app_notes.json");
+        if legacy.exists() {
+            return Self::load_from(&legacy);
+        }
+        Self::default()
     }
 
     pub fn load_from(path: &PathBuf) -> Self {
@@ -161,9 +169,20 @@ impl AppNotes {
         if note.chars().count() > MAX_NOTE_LEN {
             return Err(format!("Note must be at most {MAX_NOTE_LEN} characters"));
         }
+        let clean_note: String = note.chars().filter(|c| !c.is_control()).collect();
+        let clean_note = clean_note.trim();
+        if clean_note.is_empty() {
+            return Err("Note cannot be empty".into());
+        }
+        if !self.apps.contains_key(app) && self.apps.len() >= 10 {
+            return Err("At most 10 apps can have notes".into());
+        }
         let entry = self.apps.entry(app.to_string()).or_default();
-        if !entry.iter().any(|existing| existing == note) {
-            entry.push(note.to_string());
+        if !entry.iter().any(|existing| existing == clean_note) {
+            if entry.len() >= 5 {
+                return Err("At most 5 notes per app".into());
+            }
+            entry.push(clean_note.to_string());
         }
         Ok(())
     }
@@ -190,12 +209,21 @@ fn write_private_json<T: Serialize>(path: &PathBuf, value: &T) -> Result<(), Str
         }
     }
     let text = serde_json::to_string_pretty(value).map_err(|e| format!("serialize json: {e}"))?;
-    fs::write(path, text).map_err(|e| format!("write json: {e}"))?;
-    #[cfg(unix)]
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).map_err(|e| format!("open temp json: {e}"))?;
+        f.write_all(text.as_bytes()).map_err(|e| format!("write temp json: {e}"))?;
+        let _ = f.sync_all();
     }
+    fs::rename(&tmp, path).map_err(|e| format!("rename json: {e}"))?;
     Ok(())
 }
 

@@ -51,6 +51,14 @@ pub mod tray;
 pub mod tts;
 pub mod worker;
 
+pub mod chatgpt_plan;
+pub mod instant;
+pub mod own_windows;
+pub mod routines;
+pub mod share;
+pub mod shortcuts;
+pub mod whisper;
+
 #[cfg(all(target_os = "linux", feature = "gui"))]
 pub mod gui;
 

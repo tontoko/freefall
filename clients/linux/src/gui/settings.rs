@@ -17,7 +17,12 @@ use crate::autostart;
 use crate::doctor;
 use crate::gui::onboarding;
 use crate::keyring;
+use crate::chatgpt_plan;
 use crate::memory::{AppNotes, MemoryStore};
+use crate::own_windows;
+use crate::routines::{self, Routine, RoutineStore};
+use crate::shortcuts::{self, ShortcutSpec};
+use crate::whisper;
 use crate::settings::{
     AppSettings, CLOUD_VOICES, CaptureMode, CursorSpeed, KEY_ACCOUNTS, PROVIDERS, PointerTolerance, TtsEngine,
     VOICE_LANGUAGES,
@@ -29,6 +34,8 @@ pub fn open_settings_window(
     settings: Rc<RefCell<AppSettings>>,
     cmd_tx: Sender<UiCommand>,
     on_buddy_visibility: impl Fn(bool) + 'static + Clone,
+    on_cursor_speed: impl Fn(CursorSpeed) + 'static + Clone,
+    on_shortcuts_changed: impl Fn() + 'static + Clone,
 ) {
     let win = Window::builder()
         .application(app)
@@ -47,7 +54,7 @@ pub fn open_settings_window(
     sidebar.set_width_request(170);
 
     // 1. General
-    let general_pane = build_general_pane(app, Rc::clone(&settings), cmd_tx.clone(), on_buddy_visibility);
+    let general_pane = build_general_pane(app, Rc::clone(&settings), cmd_tx.clone(), on_buddy_visibility, on_cursor_speed);
     stack.add_titled(&wrap_scroll(&general_pane), Some("general"), "General");
 
     // 2. Voice
@@ -63,14 +70,18 @@ pub fn open_settings_window(
     stack.add_titled(&wrap_scroll(&safety_pane), Some("safety"), "Safety");
 
     // 5. Shortcuts
-    let shortcuts_pane = build_shortcuts_pane(Rc::clone(&settings));
+    let shortcuts_pane = build_shortcuts_pane(Rc::clone(&settings), on_shortcuts_changed);
     stack.add_titled(&wrap_scroll(&shortcuts_pane), Some("shortcuts"), "Shortcuts");
 
     // 6. Privacy
     let privacy_pane = build_privacy_pane(Rc::clone(&settings), cmd_tx.clone());
     stack.add_titled(&wrap_scroll(&privacy_pane), Some("privacy"), "Privacy");
 
-    // 7. About
+    // 7. Routines
+    let routines_pane = build_routines_pane(cmd_tx.clone());
+    stack.add_titled(&wrap_scroll(&routines_pane), Some("routines"), "Routines");
+
+    // 8. About
     let about_pane = build_about_pane();
     stack.add_titled(&wrap_scroll(&about_pane), Some("about"), "About");
 
@@ -135,6 +146,7 @@ fn build_general_pane(
     settings: Rc<RefCell<AppSettings>>,
     cmd_tx: Sender<UiCommand>,
     on_buddy_visibility: impl Fn(bool) + 'static + Clone,
+    on_cursor_speed: impl Fn(CursorSpeed) + 'static + Clone,
 ) -> GtkBox {
     let b = pane_box("General");
     b.append(&section_header("Behaviour"));
@@ -160,6 +172,14 @@ fn build_general_pane(
             };
             let mut s = s_ref.borrow_mut();
             if m == Mode::Drive && !s.drive_consent {
+                let prev_idx = match s.mode {
+                    Mode::DryRun => 0,
+                    Mode::Background => 1,
+                    Mode::Guide => 2,
+                    Mode::Drive => 3,
+                };
+                drop(s);
+                dd.set_selected(prev_idx);
                 return;
             }
             s.mode = m;
@@ -264,14 +284,18 @@ fn build_general_pane(
     });
     {
         let s_ref = Rc::clone(&settings);
+        let cb = on_cursor_speed.clone();
         cspeed_dd.connect_selected_notify(move |dd| {
-            let mut s = s_ref.borrow_mut();
-            s.cursor_speed = match dd.selected() {
+            let speed = match dd.selected() {
                 0 => CursorSpeed::Slow,
                 2 => CursorSpeed::Fast,
                 _ => CursorSpeed::Normal,
             };
+            let mut s = s_ref.borrow_mut();
+            s.cursor_speed = speed;
             let _ = s.save();
+            drop(s);
+            cb(speed);
         });
     }
     b.append(&row_with("Pointer speed", None, &cspeed_dd));
@@ -389,6 +413,34 @@ fn build_voice_pane(settings: Rc<RefCell<AppSettings>>, cmd_tx: Sender<UiCommand
         &local_sw,
     ));
     b.append(&row_with("Local Whisper URL", None, &local_url_entry));
+
+    let whisper_bin = whisper::find_whisper_binary();
+    let whisper_models = whisper::list_local_models();
+    let whisper_healthy = whisper::is_server_healthy(&settings.borrow().voice_local_url);
+    let whisper_info = format!(
+        "Server: {} · Binary: {} · Local models: {}",
+        if whisper_healthy { "running" } else { "stopped" },
+        whisper_bin.as_deref().unwrap_or("not found"),
+        whisper_models.len()
+    );
+    let whisper_btns = GtkBox::new(Orientation::Horizontal, 6);
+    let start_w = Button::with_label("Start Whisper");
+    let stop_w = Button::with_label("Stop");
+    {
+        let tx = cmd_tx.clone();
+        start_w.connect_clicked(move |_| {
+            let _ = tx.send(UiCommand::StartLocalWhisper);
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        stop_w.connect_clicked(move |_| {
+            let _ = tx.send(UiCommand::StopLocalWhisper);
+        });
+    }
+    whisper_btns.append(&start_w);
+    whisper_btns.append(&stop_w);
+    b.append(&row_with("Local Whisper server", Some(&whisper_info), &whisper_btns));
 
     let lang_names: Vec<&str> = VOICE_LANGUAGES.iter().map(|(_, n)| *n).collect();
     let lang_dd = DropDown::from_strings(&lang_names);
@@ -576,6 +628,35 @@ fn build_models_pane(settings: Rc<RefCell<AppSettings>>, cmd_tx: Sender<UiComman
     b.append(&row_with("Model", None, &model_entry));
     b.append(&apply_btn);
 
+    let chatgpt_lbl = Label::new(Some("Checking..."));
+    chatgpt_lbl.add_css_class("ff-caption");
+    {
+        let (tx_cg, rx_cg) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx_cg.send(chatgpt_plan::detect_sign_in());
+        });
+        let lbl_c = chatgpt_lbl.clone();
+        gtk4::glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
+            match rx_cg.try_recv() {
+                Ok(status) => {
+                    lbl_c.set_text(status.summary());
+                    if status.usable() {
+                        lbl_c.remove_css_class("ff-caption");
+                        lbl_c.add_css_class("ff-status-ready");
+                    }
+                    gtk4::glib::ControlFlow::Break
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => gtk4::glib::ControlFlow::Break,
+            }
+        });
+    }
+    b.append(&row_with(
+        chatgpt_plan::PROVIDER_NAME,
+        Some(chatgpt_plan::EXPLAINER),
+        &chatgpt_lbl,
+    ));
+
     b.append(&Separator::new(Orientation::Horizontal));
     b.append(&section_header("API keys (System Keyring)"));
 
@@ -725,35 +806,78 @@ fn build_safety_pane(settings: Rc<RefCell<AppSettings>>, cmd_tx: Sender<UiComman
     b
 }
 
-fn build_shortcuts_pane(settings: Rc<RefCell<AppSettings>>) -> GtkBox {
+fn build_shortcuts_pane(settings: Rc<RefCell<AppSettings>>, on_shortcuts_changed: impl Fn() + 'static + Clone) -> GtkBox {
     let b = pane_box("Shortcuts");
 
     let talk_entry = Entry::builder().text(&settings.borrow().shortcut_talk).build();
     let open_entry = Entry::builder().text(&settings.borrow().shortcut_open).build();
     let stop_entry = Entry::builder().text(&settings.borrow().shortcut_stop).build();
-    {
+    let apply_if_valid = {
         let s_ref = Rc::clone(&settings);
-        talk_entry.connect_changed(move |e| {
+        let te = talk_entry.clone();
+        let oe = open_entry.clone();
+        let se = stop_entry.clone();
+        let reload = on_shortcuts_changed.clone();
+        move || {
+            let Ok(talk) = ShortcutSpec::parse(&te.text()) else {
+                return;
+            };
+            let open = if oe.text().trim().is_empty() {
+                None
+            } else {
+                match ShortcutSpec::parse(&oe.text()) {
+                    Ok(v) => Some(v),
+                    Err(_) => return,
+                }
+            };
+            let stop = if se.text().trim().is_empty() {
+                None
+            } else {
+                match ShortcutSpec::parse(&se.text()) {
+                    Ok(v) => Some(v),
+                    Err(_) => return,
+                }
+            };
+            let mut others_talk = Vec::new();
+            if let Some(o) = open.clone() { others_talk.push(o); }
+            if let Some(st) = stop.clone() { others_talk.push(st); }
+            if !shortcuts::is_allowed(&talk, &others_talk) {
+                return;
+            }
+            if let Some(ref o) = open {
+                let mut others = vec![talk.clone()];
+                if let Some(st) = stop.clone() { others.push(st); }
+                if !shortcuts::is_allowed(o, &others) {
+                    return;
+                }
+            }
+            if let Some(ref st) = stop {
+                let mut others = vec![talk.clone()];
+                if let Some(o) = open.clone() { others.push(o); }
+                if !shortcuts::is_allowed(st, &others) {
+                    return;
+                }
+            }
             let mut s = s_ref.borrow_mut();
-            s.shortcut_talk = e.text().to_string();
+            s.shortcut_talk = talk.format();
+            s.shortcut_open = open.map(|o| o.format()).unwrap_or_default();
+            s.shortcut_stop = stop.map(|st| st.format()).unwrap_or_default();
             let _ = s.save();
-        });
+            drop(s);
+            reload();
+        }
+    };
+    {
+        let a = apply_if_valid.clone();
+        talk_entry.connect_changed(move |_| a());
     }
     {
-        let s_ref = Rc::clone(&settings);
-        open_entry.connect_changed(move |e| {
-            let mut s = s_ref.borrow_mut();
-            s.shortcut_open = e.text().to_string();
-            let _ = s.save();
-        });
+        let a = apply_if_valid.clone();
+        open_entry.connect_changed(move |_| a());
     }
     {
-        let s_ref = Rc::clone(&settings);
-        stop_entry.connect_changed(move |e| {
-            let mut s = s_ref.borrow_mut();
-            s.shortcut_stop = e.text().to_string();
-            let _ = s.save();
-        });
+        let a = apply_if_valid.clone();
+        stop_entry.connect_changed(move |_| a());
     }
 
     b.append(&row_with("Push to talk (hold)", None, &talk_entry));
@@ -762,6 +886,51 @@ fn build_shortcuts_pane(settings: Rc<RefCell<AppSettings>>) -> GtkBox {
     esc_lbl.add_css_class("ff-mono");
     b.append(&row_with("Stop everything", Some("Always on, cannot be disabled."), &esc_lbl));
     b.append(&row_with("Also stop with", None, &stop_entry));
+
+    let conflict_lbl = Label::new(None);
+    conflict_lbl.add_css_class("ff-caption");
+    conflict_lbl.set_halign(gtk4::Align::Start);
+    conflict_lbl.set_wrap(true);
+    let update_conflict = {
+        let lbl = conflict_lbl.clone();
+        let te = talk_entry.clone();
+        let oe = open_entry.clone();
+        let se = stop_entry.clone();
+        move || {
+            let mut msgs = Vec::new();
+            let parsed_open = ShortcutSpec::parse(&oe.text()).ok();
+            let parsed_stop = ShortcutSpec::parse(&se.text()).ok();
+            if let Ok(talk) = ShortcutSpec::parse(&te.text()) {
+                let mut others = Vec::new();
+                if let Some(o) = parsed_open.clone() {
+                    others.push(o);
+                }
+                if let Some(s) = parsed_stop.clone() {
+                    others.push(s);
+                }
+                if let Some(c) = shortcuts::validate_shortcut(&talk, &others) {
+                    msgs.push(format!("Talk: {}", c.message));
+                }
+            } else if !te.text().trim().is_empty() {
+                msgs.push("Talk: invalid shortcut format (e.g. Ctrl+Space)".into());
+            }
+            lbl.set_text(&msgs.join(" | "));
+        }
+    };
+    update_conflict();
+    {
+        let u = update_conflict.clone();
+        talk_entry.connect_changed(move |_| u());
+    }
+    {
+        let u = update_conflict.clone();
+        open_entry.connect_changed(move |_| u());
+    }
+    {
+        let u = update_conflict.clone();
+        stop_entry.connect_changed(move |_| u());
+    }
+    b.append(&conflict_lbl);
 
     let restore_btn = Button::with_label("Restore Ctrl+Space");
     {
@@ -783,6 +952,7 @@ fn build_privacy_pane(settings: Rc<RefCell<AppSettings>>, cmd_tx: Sender<UiComma
     });
     {
         let s_ref = Rc::clone(&settings);
+        let tx = cmd_tx.clone();
         share_dd.connect_selected_notify(move |dd| {
             let mut s = s_ref.borrow_mut();
             s.capture_mode = if dd.selected() == 1 {
@@ -791,6 +961,7 @@ fn build_privacy_pane(settings: Rc<RefCell<AppSettings>>, cmd_tx: Sender<UiComma
                 CaptureMode::Screen
             };
             let _ = s.save();
+            let _ = tx.send(UiCommand::UpdateSettings(s.clone()));
         });
     }
     b.append(&row_with("Share", None, &share_dd));
@@ -813,6 +984,7 @@ fn build_privacy_pane(settings: Rc<RefCell<AppSettings>>, cmd_tx: Sender<UiComma
     {
         let s_ref = Rc::clone(&settings);
         let apps_c = apps.clone();
+        let tx = cmd_tx.clone();
         app_dd.connect_selected_notify(move |dd| {
             let idx = dd.selected() as usize;
             let mut s = s_ref.borrow_mut();
@@ -822,6 +994,7 @@ fn build_privacy_pane(settings: Rc<RefCell<AppSettings>>, cmd_tx: Sender<UiComma
                 apps_c.get(idx).cloned().unwrap_or_default()
             };
             let _ = s.save();
+            let _ = tx.send(UiCommand::UpdateSettings(s.clone()));
         });
     }
     b.append(&row_with(
@@ -838,6 +1011,7 @@ fn build_privacy_pane(settings: Rc<RefCell<AppSettings>>, cmd_tx: Sender<UiComma
         see_sw.connect_state_set(move |_, active| {
             let mut s = s_ref.borrow_mut();
             s.let_model_see_freefall = active;
+            own_windows::set_let_model_see_freefall(active);
             let _ = s.save();
             gtk4::glib::Propagation::Proceed
         });
@@ -859,7 +1033,7 @@ fn build_privacy_pane(settings: Rc<RefCell<AppSettings>>, cmd_tx: Sender<UiComma
             let mut s = s_ref.borrow_mut();
             s.memory_enabled = active;
             let _ = s.save();
-            let _ = tx.send(UiCommand::SyncMemory);
+            let _ = tx.send(UiCommand::UpdateSettings(s.clone()));
             gtk4::glib::Propagation::Proceed
         });
     }
@@ -913,6 +1087,7 @@ fn build_privacy_pane(settings: Rc<RefCell<AppSettings>>, cmd_tx: Sender<UiComma
             let mut notes = AppNotes::load();
             if notes.add(&na.text(), &nt.text()).is_ok() {
                 let _ = notes.save();
+                let _ = routines::sync_app_notes_to_brain_config(&notes.apps);
                 nt.set_text("");
                 refresh_notes_box(&nb);
             }
@@ -958,6 +1133,7 @@ fn refresh_notes_box(container: &GtkBox) {
             let mut n = AppNotes::load();
             n.remove_app(&app_name);
             let _ = n.save();
+            let _ = routines::sync_app_notes_to_brain_config(&n.apps);
             refresh_notes_box(&nb);
         });
         row.append(&lbl);
@@ -980,4 +1156,108 @@ fn build_about_pane() -> GtkBox {
     open_gh.connect_clicked(|_| doctor::open_url("https://github.com/tontoko/freefall"));
     b.append(&open_gh);
     b
+}
+
+fn build_routines_pane(cmd_tx: Sender<UiCommand>) -> GtkBox {
+    let b = pane_box("Routines");
+    let desc = Label::new(Some(
+        "Save multi-step shortcuts you can trigger by name (synced to the brain via routines.set).",
+    ));
+    desc.add_css_class("ff-caption");
+    desc.set_halign(gtk4::Align::Start);
+    desc.set_wrap(true);
+    b.append(&desc);
+
+    let list_box = GtkBox::new(Orientation::Vertical, 6);
+    refresh_routines_box(&list_box, cmd_tx.clone());
+    b.append(&list_box);
+
+    b.append(&Separator::new(Orientation::Horizontal));
+    b.append(&section_header("Add routine"));
+
+    let name_entry = Entry::builder().placeholder_text("Name (e.g. Morning check)").build();
+    let trigger_entry = Entry::builder().placeholder_text("Trigger / request phrase").build();
+    let steps_entry = Entry::builder()
+        .placeholder_text("Steps (one per line or semicolon-separated)")
+        .build();
+    let add_btn = Button::with_label("Save routine");
+    add_btn.add_css_class("ff-accent-btn");
+    {
+        let lb = list_box.clone();
+        let ne = name_entry.clone();
+        let te = trigger_entry.clone();
+        let se = steps_entry.clone();
+        let tx = cmd_tx.clone();
+        add_btn.connect_clicked(move |_| {
+            let name = ne.text().trim().to_string();
+            if name.is_empty() {
+                return;
+            }
+            let trigger = te.text().trim().to_string();
+            let steps = se.text().replace(';', "\n");
+            let store = RoutineStore::default_store();
+            if store
+                .upsert(Routine {
+                    name,
+                    trigger,
+                    steps,
+                })
+                .is_ok()
+            {
+                ne.set_text("");
+                te.set_text("");
+                se.set_text("");
+                let _ = tx.send(UiCommand::SyncRoutines);
+                refresh_routines_box(&lb, tx.clone());
+            }
+        });
+    }
+
+    b.append(&name_entry);
+    b.append(&trigger_entry);
+    b.append(&steps_entry);
+    b.append(&add_btn);
+    b
+}
+
+fn refresh_routines_box(container: &GtkBox, cmd_tx: Sender<UiCommand>) {
+    while let Some(c) = container.first_child() {
+        container.remove(&c);
+    }
+    let store = RoutineStore::default_store();
+    let items = store.load();
+    if items.is_empty() {
+        let l = Label::new(Some("No routines saved yet."));
+        l.add_css_class("ff-caption");
+        l.set_halign(gtk4::Align::Start);
+        container.append(&l);
+        return;
+    }
+    for r in items {
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        let summary = if r.trigger.is_empty() {
+            r.name.clone()
+        } else {
+            format!("{} — {}", r.name, r.trigger)
+        };
+        let lbl = Label::new(Some(&summary));
+        lbl.add_css_class("ff-caption");
+        lbl.set_halign(gtk4::Align::Start);
+        lbl.set_hexpand(true);
+        lbl.set_wrap(true);
+        let rm = Button::with_label("Remove");
+        let lb = container.clone();
+        let tx = cmd_tx.clone();
+        let name = r.name.clone();
+        rm.connect_clicked(move |_| {
+            let s = RoutineStore::default_store();
+            if s.remove(&name).is_ok() {
+                let _ = tx.send(UiCommand::SyncRoutines);
+                refresh_routines_box(&lb, tx.clone());
+            }
+        });
+        row.append(&lbl);
+        row.append(&rm);
+        container.append(&row);
+    }
 }

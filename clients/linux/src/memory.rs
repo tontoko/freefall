@@ -199,7 +199,9 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-fn write_private_json<T: Serialize>(path: &PathBuf, value: &T) -> Result<(), String> {
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn write_private_json<T: Serialize>(path: &PathBuf, value: &T) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create dir: {e}"))?;
         #[cfg(unix)]
@@ -209,7 +211,8 @@ fn write_private_json<T: Serialize>(path: &PathBuf, value: &T) -> Result<(), Str
         }
     }
     let text = serde_json::to_string_pretty(value).map_err(|e| format!("serialize json: {e}"))?;
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     {
         use std::io::Write;
         let mut opts = fs::OpenOptions::new();

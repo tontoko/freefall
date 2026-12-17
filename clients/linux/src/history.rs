@@ -56,11 +56,7 @@ impl HistoryStore {
     }
 
     fn save(&self, items: &[HistoryItem]) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create state dir: {e}"))?;
-        }
-        let text = serde_json::to_string_pretty(items).map_err(|e| format!("serialize history: {e}"))?;
-        fs::write(&self.path, text).map_err(|e| format!("write history: {e}"))
+        crate::memory::write_private_json(&self.path, &items)
     }
 }
 
@@ -86,6 +82,12 @@ mod tests {
         assert_eq!(store.load()[0].request, "scroll down");
         store.clear().unwrap();
         assert!(store.load().is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join("history.json")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "history.json must be written with mode 0600");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -470,4 +470,20 @@ mod tests {
         assert_eq!(draw_layer(), (vec![7, 8], false));
         set_draw_windows(vec![], true);
     }
+
+    #[test]
+    fn injected_scope_clears_in_flight_on_drop() {
+        injected_input().reset();
+        {
+            let _scope = InjectedScope::enter();
+            assert!(is_injected_recent(0), "in_flight must report active while scope is held");
+        }
+        // Once dropped, in_flight must be 0; a 0ms window must not stay stuck true.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert!(
+            !is_injected_recent(1),
+            "in_flight leaked after InjectedScope dropped"
+        );
+        injected_input().reset();
+    }
 }

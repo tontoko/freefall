@@ -271,11 +271,7 @@ impl AppSettings {
     }
 
     pub fn save_to(&self, path: &PathBuf) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create config dir: {e}"))?;
-        }
-        let text = serde_json::to_string_pretty(self).map_err(|e| format!("serialize settings: {e}"))?;
-        fs::write(path, text).map_err(|e| format!("write settings: {e}"))
+        crate::memory::write_private_json(path, self)
     }
 }
 
@@ -301,6 +297,12 @@ mod tests {
 
         let loaded = AppSettings::load_from(&path);
         assert_eq!(loaded, s);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "settings.json must be written with mode 0600");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -795,7 +795,7 @@ impl Input for XTestInput {
             return Err("bad_command: the user holds a modifier key".into());
         }
         let ops = input::ops(events)?;
-        crate::own_windows::begin_injected();
+        let _injected = crate::own_windows::InjectedScope::enter();
         let res = (|| -> Result<(), String> {
             for op in ops {
                 match op {
